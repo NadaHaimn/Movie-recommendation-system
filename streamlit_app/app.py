@@ -1,95 +1,234 @@
-import streamlit as st
-import pandas as pd
-import pickle
-import requests
+"""Streamlit app for the Movie Recommendation System.
+
+Builds the TF-IDF & cosine similarity model directly from `data/tmdb_5000_movies.csv`
+and `data/tmdb_5000_credits.csv` inside `@st.cache_resource` so it runs reliably on
+Streamlit Cloud without Git LFS or pickle version errors.
+"""
+
+import ast
 import os
+import re
+from pathlib import Path
+
+import pandas as pd
+import requests
+import streamlit as st
 from dotenv import load_dotenv
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
-# تحميل المتغيرات البيئية
+st.set_page_config(page_title="Movie Recommendation System", page_icon="🎬", layout="wide")
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+PLACEHOLDER_POSTER = "https://placehold.co/500x750/111827/22d3ee?text=No+Poster"
+
 load_dotenv()
-api_key = os.getenv("TMBD_API_Key")
-
-# تحميل البيانات
-movies = pickle.load(open("models/movies.pkl", "rb"))
-similarity = pickle.load(open("models/similarity.pkl", "rb"))
 
 
-# دالة جلب البوستر والتقييم
-def fetch_poster(movie_id):
-    url = f'https://api.themoviedb.org/3/movie/{movie_id}?api_key={api_key}&language=en-US'
-    response = requests.get(url)
-    data = response.json()
-    poster_path = data.get('poster_path')
-    rating = data.get('vote_average', 'N/A')
+def get_tmdb_api_key() -> str:
+    """Read TMDb API key from Streamlit Secrets or environment variables."""
+    for key_name in ("TMBD_API_Key", "TMDB_API_KEY", "TMDB_API_Key"):
+        try:
+            if key_name in st.secrets:
+                val = str(st.secrets[key_name]).strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+        env_val = os.getenv(key_name, "").strip()
+        if env_val:
+            return env_val
+    return ""
 
-    if poster_path:
-        poster_url = f'https://image.tmdb.org/t/p/w500{poster_path}'
-    else:
-        poster_url = 'https://via.placeholder.com/500x750.png?text=No+Poster+Available'
 
-    return poster_url, rating
+API_KEY = get_tmdb_api_key()
 
-# دالة جلب رابط التريلر
-def fetch_trailer_url(movie_id):
-    url = f'https://api.themoviedb.org/3/movie/{movie_id}/videos?api_key={api_key}&language=en-US'
-    response = requests.get(url)
-    data = response.json()
-    for video in data.get('results', []):
-        if video['type'] == 'Trailer' and video['site'] == 'YouTube':
-            return f"https://www.youtube.com/watch?v={video['key']}"
+
+def _extract_names(obj: str) -> list[str]:
+    try:
+        return [item["name"].replace(" ", "") for item in ast.literal_eval(obj)]
+    except (ValueError, SyntaxError, TypeError):
+        return []
+
+
+def _extract_top_cast(obj: str) -> list[str]:
+    try:
+        return [item["name"].replace(" ", "") for item in ast.literal_eval(obj)[:3]]
+    except (ValueError, SyntaxError, TypeError):
+        return []
+
+
+def _get_director(obj: str) -> str:
+    try:
+        for item in ast.literal_eval(obj):
+            if item.get("job") == "Director":
+                return item["name"].replace(" ", "")
+    except (ValueError, SyntaxError, TypeError):
+        pass
+    return ""
+
+
+@st.cache_resource(show_spinner="Building movie recommendation engine...")
+def load_model_data():
+    """Load CSVs from data/ and compute TF-IDF cosine similarity & weighted ratings."""
+    movies_csv = DATA_DIR / "tmdb_5000_movies.csv"
+    credits_csv = DATA_DIR / "tmdb_5000_credits.csv"
+
+    if not movies_csv.exists() or not credits_csv.exists():
+        raise FileNotFoundError(
+            f"Expected `tmdb_5000_movies.csv` and `tmdb_5000_credits.csv` in `{DATA_DIR}`."
+        )
+
+    movies_raw = pd.read_csv(movies_csv)
+    credits_raw = pd.read_csv(credits_csv)
+
+    if "title" in credits_raw.columns:
+        credits_raw = credits_raw.drop(columns=["title"])
+    credits_raw = credits_raw.rename(columns={"movie_id": "id"})
+
+    merged = movies_raw.merge(credits_raw, on="id")
+    df = merged[
+        ["id", "title", "overview", "genres", "keywords", "cast", "crew", "vote_average", "vote_count"]
+    ].copy()
+
+    df["overview"] = df["overview"].fillna("")
+    df["genres"] = df["genres"].apply(_extract_names)
+    df["keywords"] = df["keywords"].apply(_extract_names)
+    df["cast"] = df["cast"].apply(_extract_top_cast)
+    df["crew"] = df["crew"].apply(_get_director)
+
+    raw_tags = (
+        df["overview"]
+        + " "
+        + df["genres"].apply(" ".join)
+        + " "
+        + df["keywords"].apply(" ".join)
+        + " "
+        + df["cast"].apply(" ".join)
+        + " "
+        + df["crew"]
+    )
+    df["tags"] = raw_tags.str.lower().apply(lambda t: re.sub(r"[^a-z0-9\s]", " ", t))
+
+    # IMDB weighted rating formula for Trending Movies
+    v = df["vote_count"]
+    r = df["vote_average"]
+    c = df["vote_average"].mean()
+    m = df["vote_count"].quantile(0.7)
+    df["weighted_average"] = (r * v + c * m) / (v + m)
+
+    final_df = df[["id", "title", "genres", "vote_average", "vote_count", "weighted_average"]].reset_index(drop=True)
+
+    tfidf = TfidfVectorizer(max_features=5000, stop_words="english")
+    matrix = tfidf.fit_transform(df["tags"])
+    similarity = cosine_similarity(matrix)
+
+    return final_df, similarity
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_poster(movie_id: int, fallback_rating: float | str = "N/A") -> tuple[str, str | float]:
+    if not API_KEY:
+        return PLACEHOLDER_POSTER, round(float(fallback_rating), 1) if fallback_rating != "N/A" else "N/A"
+    try:
+        url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={API_KEY}&language=en-US"
+        resp = requests.get(url, timeout=6)
+        resp.raise_for_status()
+        data = resp.json()
+        poster_path = data.get("poster_path")
+        rating = data.get("vote_average", fallback_rating)
+        poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else PLACEHOLDER_POSTER
+        return poster_url, round(float(rating), 1) if isinstance(rating, (int, float)) else rating
+    except Exception:
+        return PLACEHOLDER_POSTER, round(float(fallback_rating), 1) if fallback_rating != "N/A" else "N/A"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_trailer_url(movie_id: int) -> str | None:
+    if not API_KEY:
+        return None
+    try:
+        url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos?api_key={API_KEY}&language=en-US"
+        resp = requests.get(url, timeout=6)
+        resp.raise_for_status()
+        for video in resp.json().get("results", []):
+            if video.get("type") == "Trailer" and video.get("site") == "YouTube":
+                return f"https://www.youtube.com/watch?v={video['key']}"
+    except Exception:
+        pass
     return None
 
-# دالة التوصية
-def recommend(movie, selected_genre):
-    try:
-        index = movies[movies['title'].str.lower() == movie.lower()].index[0]
-    except IndexError:
-        return [], []
 
-    distances = similarity[index]
-    movie_list = sorted(list(enumerate(distances)), reverse=True, key=lambda x: x[1])[1:]
+def recommend(movies_df: pd.DataFrame, similarity_mat, movie_title: str, selected_genre: str):
+    matches = movies_df[movies_df["title"].str.lower() == movie_title.lower()]
+    if matches.empty:
+        return []
 
-    recommended_movies = []
-    recommended_posters = []
+    index = matches.index[0]
+    distances = similarity_mat[index]
+    ranked = sorted(enumerate(distances), reverse=True, key=lambda x: x[1])[1:]
 
-    for i in movie_list:
-        movie_data = movies.iloc[i[0]]
-        if selected_genre != "All" and selected_genre not in movie_data["genres"]:
+    results = []
+    for idx, _score in ranked:
+        row = movies_df.iloc[idx]
+        if selected_genre != "All" and selected_genre not in row["genres"]:
             continue
-        movie_id = movie_data["id"]
-        recommended_movies.append(movie_data["title"])
-        poster, rating = fetch_poster(movie_id)
-        recommended_posters.append((poster, rating))
-        if len(recommended_movies) == 5:
+        results.append(row)
+        if len(results) == 5:
             break
+    return results
 
-    return recommended_movies, recommended_posters
 
-# إعداد شكل الصفحة
-st.set_page_config(page_title="Movie Recommendation System", layout="wide")
+def render_movie_card(movie_row):
+    movie_id = int(movie_row["id"])
+    title = movie_row["title"]
+    fallback_rating = movie_row.get("vote_average", "N/A")
+    poster, rating = fetch_poster(movie_id, fallback_rating)
+    trailer_url = fetch_trailer_url(movie_id)
 
-# تنسيق الواجهة
-st.markdown("""
+    st.markdown(f"<h5 style='text-align: center; min-height: 48px;'>{title}</h5>", unsafe_allow_html=True)
+    st.markdown(
+        f"""
+        <div style='text-align: center; margin-top: 8px;'>
+            <img src='{poster}' style='width: 100%; border-radius: 10px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);' />
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"<p style='text-align: center; margin-top: 8px;'>⭐ Rating: {rating}</p>", unsafe_allow_html=True)
+
+    if trailer_url:
+        st.markdown(
+            f"""
+            <div style='text-align: center; margin-top: 2px; margin-bottom: 24px;'>
+                <a href='{trailer_url}' target='_blank' style='
+                    background-color: #e50914;
+                    color: white;
+                    padding: 6px 14px;
+                    text-decoration: none;
+                    border-radius: 6px;
+                    font-size: 13px;
+                    display: inline-block;
+                '>🎞 Watch Trailer</a>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# ── Styling ──────────────────────────────────────────────────────────────────
+st.markdown(
+    """
     <style>
-        .main {
-            display: flex;
-            justify-content: center;
-        }
         .block-container {
             width: 100%;
             max-width: 1150px;
-            padding-top: 80px;
+            padding-top: 4rem;
             padding-bottom: 2rem;
+            background-color: rgba(11, 17, 32, 0.78);
+            border-radius: 16px;
         }
-    </style>
-""", unsafe_allow_html=True)
-
-# عنوان الصفحة
-st.markdown("<h1 style='text-align: center;'> Movie Recommendation System 🎬</h1>", unsafe_allow_html=True)
-st.markdown("")
-# خلفية بصورة مع طبقة شفافة حسب الوضع الليلي أو النهاري
-st.markdown("""
-    <style>
         .stApp {
             background-image: url("https://images.unsplash.com/photo-1524985069026-dd778a71c7b4?auto=format&fit=crop&w=1740&q=80");
             background-size: cover;
@@ -97,122 +236,63 @@ st.markdown("""
             background-attachment: fixed;
             background-repeat: no-repeat;
         }
-
         @media (prefers-color-scheme: light) {
             .block-container {
-                background-color: rgba(255, 255, 255, 0.6); /* خلفية فاتحة شفافة للـ light mode */
+                background-color: rgba(255, 255, 255, 0.82);
             }
         }
     </style>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
 
-# اختيار الفيلم
-movies_list = movies['title'].values
-st.markdown("<p style='font-size: 25px; margin-bottom:-8px;'>🎬 Choose a movie from the list:</p>", unsafe_allow_html=True)
+# ── Load Data & Similarity ───────────────────────────────────────────────────
+movies, similarity = load_model_data()
+
+st.markdown("<h1 style='text-align: center;'>Movie Recommendation System 🎬</h1>", unsafe_allow_html=True)
+
+if not API_KEY:
+    st.info(
+        "TMDb API key not configured — recommendations and ratings work offline, "
+        "and posters/trailers will appear once `TMBD_API_Key` is added in Streamlit Secrets."
+    )
+
+movies_list = movies["title"].values
+st.markdown("<p style='font-size: 22px; margin-bottom: -8px;'>🎬 Choose a movie from the list:</p>", unsafe_allow_html=True)
 
 selected_movie = st.selectbox(
-    label="select a movie",
+    label="Select a movie",
     options=movies_list,
     index=None,
     placeholder="Search or choose a movie first...",
+    label_visibility="collapsed",
 )
 
-# زر الفلتر قبل زر Show Recommendations
-with st.expander("🎯 Filter", expanded=False):
-    genre_options = ["All"] + sorted({genre for sublist in movies["genres"] for genre in sublist})
+with st.expander("🎯 Filter by Genre", expanded=False):
+    genre_options = ["All"] + sorted({g for sublist in movies["genres"] for g in sublist})
     selected_genre = st.selectbox("Select Genre", options=genre_options, key="genre_filter")
 
-# عرض التوصيات
-recommendation_placeholder = st.empty()
-
-# زر التوصيات
-if st.button('🎥 Show Recommendations'):
+if st.button("🎥 Show Recommendations", type="primary"):
     if not selected_movie:
         st.error("⚠️ Please select a movie first.")
     else:
-        names, posters = recommend(selected_movie, selected_genre)
-        with recommendation_placeholder:
-            if names:
-                cols = st.columns(5)
-                for i in range(len(names)):
-                    with cols[i]:
-                        movie_id = movies[movies['title'] == names[i]]['id'].values[0]
-                        movie_url = f"https://www.themoviedb.org/movie/{movie_id}"
-                        poster, rating = posters[i]
+        recs = recommend(movies, similarity, selected_movie, selected_genre)
+        if recs:
+            cols = st.columns(len(recs))
+            for col, row in zip(cols, recs):
+                with col:
+                    render_movie_card(row)
+        else:
+            st.error("⚠️ No recommendations found for this movie and genre filter. Try another combination.")
 
-                        st.markdown(f"<h5 style='text-align: center;'>{names[i]}</h5>", unsafe_allow_html=True)
-
-                        st.markdown(f"""
-                            <div style='text-align: center;margin-top: 20px;'>
-                                <a>
-                                    <img src='{poster}' style='border-radius: 10px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);'>
-                                </a>
-                            </div>
-                        """, unsafe_allow_html=True)
-
-                        st.markdown(f"<p style='text-align: center;margin-top: 8px;'>⭐️ Ratings: {rating}</p>", unsafe_allow_html=True)
-
-                        trailer_url = fetch_trailer_url(movie_id)
-                        if trailer_url:
-                            st.markdown(f"""
-                                <div style='text-align: center; margin-top: 1px; margin-bottom: 30px;'>
-                                    <a href='{trailer_url}' target='_blank' style='
-                                        background-color: #e50914;
-                                        color: white;
-                                        padding: 6px 14px;
-                                        text-decoration: none;
-                                        border-radius: 6px;
-                                        font-size: 13px;
-                                        display: inline-block;
-                                    '>🎞 Watch Trailer</a>
-                                </div>
-                            """, unsafe_allow_html=True)
-            else:
-                st.error("⚠️ No recommendations found for this movie. Please try another one.")
-
-# عرض قائمة Top Trending في البداية
 if not selected_movie:
-    st.markdown("<h3 style='margin-top:50px;'>🔥 Top Trending Movies</h3>", unsafe_allow_html=True)
-
+    st.markdown("<h3 style='margin-top: 40px;'>🔥 Top Trending Movies</h3>", unsafe_allow_html=True)
     trending = movies.copy()
     if selected_genre != "All":
-        trending = trending[trending["genres"].apply(lambda genres: selected_genre in genres)]
-
-    trending_movies = trending.sort_values(by='weighted_average', ascending=False).head(10)
+        trending = trending[trending["genres"].apply(lambda gs: selected_genre in gs)]
+    top_trending = trending.sort_values(by="weighted_average", ascending=False).head(10)
 
     cols = st.columns(5)
-    for i in range(len(trending_movies)):
+    for i, (_, row) in enumerate(top_trending.iterrows()):
         with cols[i % 5]:
-            movie = trending_movies.iloc[i]
-            movie_id = movie['id']
-            title = movie['title']
-            poster, rating = fetch_poster(movie_id)
-
-            st.markdown(f"<h5 style='text-align: center;'>{title}</h5>", unsafe_allow_html=True)
-
-            st.markdown(f"""
-                <div style='text-align: center;margin-top: 20px;'>
-                    <a>
-                        <img src='{poster}' style='border-radius: 10px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);'>
-                    </a>
-                </div>
-            """, unsafe_allow_html=True)
-
-            st.markdown(f"<p style='text-align: center;margin-top: 8px;'>⭐️ Ratings: {rating}</p>", unsafe_allow_html=True)
-
-            trailer_url = fetch_trailer_url(movie_id)
-            if trailer_url:
-                st.markdown(f"""
-                    <div style='text-align: center; margin-top: 1px; margin-bottom: 30px;'>
-                        <a href='{trailer_url}' target='_blank' style='
-                            background-color: #e50914;
-                            color: white;
-                            padding: 6px 14px;
-                            text-decoration: none;
-                            border-radius: 6px;
-                            font-size: 13px;
-                            display: inline-block;
-                        '>🎞 Watch Trailer</a>
-                    </div>
-                """, unsafe_allow_html=True)
-                
+            render_movie_card(row)
