@@ -1,5 +1,10 @@
 # 🎬 Movie Recommendation System
 
+[![Live Streamlit Demo](https://img.shields.io/badge/🚀_Live_Demo-Streamlit_App-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://movie-recommendation-system-cmqvvjku3p3fqfscvmwgaa.streamlit.app/)
+
+> **Try it live:** https://movie-recommendation-system-cmqvvjku3p3fqfscvmwgaa.streamlit.app/
+
+
 [![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?style=for-the-badge&logo=Streamlit&logoColor=white)](https://streamlit.io/)
 [![TMDB](https://img.shields.io/badge/TMDB-01D277?style=for-the-badge&logo=tmdb&logoColor=white)](https://www.themoviedb.org/)
 
